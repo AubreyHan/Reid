@@ -1,0 +1,12 @@
+{
+  "exam-scan-inbox": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/opt/homebrew/bin/python3 -B ./skills/exam-scan-grader/scripts/inbox_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

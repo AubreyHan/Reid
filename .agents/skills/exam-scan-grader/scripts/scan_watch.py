@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Canon imageFORMULA P-208II scanner watcher & batch helper (SANE / canon_dr).
+"""Canon imageFORMULA P-208II scanner daemon, inbox manager & batch helper.
 
-Zero third-party Python dependencies: uses stdlib + ctypes (libsane.dylib) +
-Homebrew scanimage + macOS built-in sips/afplay.
+Uses SANE (canon_dr) via ctypes (libsane.dylib) + Homebrew scanimage +
+macOS built-in sips/afplay/osascript. Zero third-party Python dependencies.
 
 All raw and processed scan images live outside the Git repository by default
-under ~/Library/Caches/reid-exam-scans/<session>/.
+under ~/Library/Caches/reid-exam-scans/ (overridable via REID_SCAN_CACHE_ROOT).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import ctypes.util
 import datetime as dt
+import fcntl
 import json
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -25,7 +28,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 # ---------------------------------------------------------------------------
 # Constants & SANE C ABI (verified against /opt/homebrew/include/sane/sane.h)
@@ -35,7 +38,10 @@ CANON_VENDOR_ID = 0x1083
 P208II_MASS_STORAGE_PID = 0x1660
 P208II_SCANNER_PID = 0x165F
 
-DEFAULT_CACHE_ROOT = Path.home() / "Library" / "Caches" / "reid-exam-scans"
+LAUNCH_AGENT_LABEL = "com.reid.exam-scan-daemon"
+LAUNCH_AGENT_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
+PREFERRED_PYTHON = "/opt/homebrew/bin/python3"
+
 DEFAULT_LIBSANE_PATHS = (
     "/opt/homebrew/lib/libsane.dylib",
     "/usr/local/lib/libsane.dylib",
@@ -63,13 +69,24 @@ SANE_STATUS_NO_DOCS = 7
 
 SANE_TYPE_BOOL = 0
 SANE_TYPE_INT = 1
-SANE_TYPE_FIXED = 2
-SANE_TYPE_STRING = 3
-SANE_TYPE_BUTTON = 4
-SANE_TYPE_GROUP = 5
 
 SANE_CAP_INACTIVE = 1 << 5
 SANE_ACTION_GET_VALUE = 0
+
+
+def get_paths() -> dict[str, Path]:
+    env_root = os.environ.get("REID_SCAN_CACHE_ROOT", "").strip()
+    cache_root = Path(env_root).expanduser().resolve() if env_root else (
+        Path.home() / "Library" / "Caches" / "reid-exam-scans"
+    )
+    return {
+        "cache_root": cache_root,
+        "inbox_dir": cache_root / "inbox",
+        "archive_dir": cache_root / "archive",
+        "daemon_pid": cache_root / "daemon.pid",
+        "daemon_state": cache_root / "daemon_state.json",
+        "daemon_log": cache_root / "daemon.log",
+    }
 
 
 class SANE_Device(ctypes.Structure):
@@ -308,12 +325,66 @@ class SaneSession:
 
 
 # ---------------------------------------------------------------------------
-# USB detection helpers (macOS)
+# Fast USB detection helpers (macOS)
 # ---------------------------------------------------------------------------
 
 
+def _usb_mode_for_pid(pid_val: int) -> str:
+    if pid_val == P208II_MASS_STORAGE_PID:
+        return "mass_storage"
+    if pid_val == P208II_SCANNER_PID:
+        return "scanner"
+    return "unknown"
+
+
+def probe_canon_usb_fast() -> list[dict[str, str]]:
+    """Cheap (~10ms) ioreg scan for Canon (0x1083) IOUSBHostDevice nodes."""
+    try:
+        out = subprocess.check_output(
+            ["ioreg", "-r", "-c", "IOUSBHostDevice", "-w0"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return []
+
+    devices: list[dict[str, str]] = []
+    seen: set[tuple[int, int, str]] = set()
+    # Split whenever a new IOUSBHostDevice object header starts.
+    blocks = re.split(r"(?=\+-o [^\n]*<class IOUSBHostDevice,)", out)
+    for block in blocks:
+        if "<class IOUSBHostDevice," not in block:
+            continue
+        vid_m = re.search(r'"idVendor"\s*=\s*(\d+)', block)
+        pid_m = re.search(r'"idProduct"\s*=\s*(\d+)', block)
+        if not vid_m or int(vid_m.group(1)) != CANON_VENDOR_ID:
+            continue
+        pid_val = int(pid_m.group(1)) if pid_m else 0
+        name_m = re.search(r'"(?:kUSBProductString|USB Product Name)"\s*=\s*"([^"]+)"', block)
+        sn_m = re.search(r'"(?:kUSBSerialNumberString|USB Serial Number)"\s*=\s*"([^"]+)"', block)
+        serial = sn_m.group(1).strip() if sn_m else ""
+        key = (CANON_VENDOR_ID, pid_val, serial)
+        if key in seen:
+            continue
+        seen.add(key)
+        devices.append(
+            {
+                "name": name_m.group(1).strip() if name_m else "CANON USB Device",
+                "vendor_id": hex(CANON_VENDOR_ID),
+                "product_id": hex(pid_val),
+                "serial": serial,
+                "mode": _usb_mode_for_pid(pid_val),
+            }
+        )
+    return devices
+
+
 def probe_canon_usb() -> list[dict[str, str]]:
-    """Inspect macOS USB host tree for Canon (0x1083) devices."""
+    """Inspect macOS USB host tree for Canon (0x1083) devices (ioreg first)."""
+    fast = probe_canon_usb_fast()
+    if fast:
+        return fast
     devices: list[dict[str, str]] = []
     try:
         out = subprocess.check_output(
@@ -336,25 +407,20 @@ def probe_canon_usb() -> list[dict[str, str]]:
         if not vid_m or int(vid_m.group(1), 16) != CANON_VENDOR_ID:
             continue
         pid_val = int(pid_m.group(1), 16) if pid_m else 0
-        mode = "unknown"
-        if pid_val == P208II_MASS_STORAGE_PID:
-            mode = "mass_storage"
-        elif pid_val == P208II_SCANNER_PID:
-            mode = "scanner"
         devices.append(
             {
                 "name": name_m.group(1).strip() if name_m else "CANON USB Device",
                 "vendor_id": vid_m.group(1).lower(),
                 "product_id": pid_m.group(1).lower() if pid_m else "",
                 "serial": sn_m.group(1).strip() if sn_m else "",
-                "mode": mode,
+                "mode": _usb_mode_for_pid(pid_val),
             }
         )
     return devices
 
 
 # ---------------------------------------------------------------------------
-# Manifest, session cleanup, chime, and blank-page detection
+# Locking, manifest, cleanup, chime, notification & blank-page detection
 # ---------------------------------------------------------------------------
 
 
@@ -364,18 +430,48 @@ def now_iso() -> str:
 
 def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
-def load_manifest(session_dir: Path, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
-    mf = session_dir / "manifest.json"
-    if mf.is_file():
+def read_json_safe(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+@contextlib.contextmanager
+def inbox_lock(inbox_dir: Path) -> Iterator[None]:
+    """Exclusive advisory lock protecting inbox writes vs claim/discard."""
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = inbox_dir / ".lock"
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
-            return json.loads(mf.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def ensure_inbox_dirs(inbox_dir: Path) -> None:
+    for sub in ("raw", "pages", "skipped_blank"):
+        (inbox_dir / sub).mkdir(parents=True, exist_ok=True)
+
+
+def load_manifest(
+    session_dir: Path,
+    defaults: dict[str, Any] | None = None,
+    manifest_filename: str = "manifest.json",
+) -> dict[str, Any]:
+    mf = session_dir / manifest_filename
+    existing = read_json_safe(mf)
+    if existing is not None:
+        return existing
     base: dict[str, Any] = {
         "session_dir": str(session_dir),
         "created_at": now_iso(),
@@ -395,17 +491,15 @@ def load_manifest(session_dir: Path, defaults: dict[str, Any] | None = None) -> 
     return base
 
 
-def cleanup_old_sessions(cache_root: Path, days: float, exclude: Path | None = None) -> list[str]:
+def _cleanup_expired_subdirs(root_dir: Path, days: float, exclude: Path | None = None) -> list[str]:
     removed: list[str] = []
-    if days <= 0 or not cache_root.is_dir():
-        return removed
-    resolved_root = cache_root.resolve()
-    if resolved_root.name != "reid-exam-scans":
+    if days <= 0 or not root_dir.is_dir():
         return removed
     exclude_resolved = exclude.resolve() if exclude else None
     cutoff = time.time() - days * 86400.0
-    for entry in sorted(resolved_root.iterdir()):
-        if not entry.is_dir() or entry.name.startswith("."):
+    reserved_names = {"inbox", "archive"}
+    for entry in sorted(root_dir.iterdir()):
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name in reserved_names:
             continue
         if exclude_resolved and entry.resolve() == exclude_resolved:
             continue
@@ -425,12 +519,52 @@ def cleanup_old_sessions(cache_root: Path, days: float, exclude: Path | None = N
     return removed
 
 
+def cleanup_old_sessions(cache_root: Path, days: float, exclude: Path | None = None) -> list[str]:
+    """Clean expired legacy session dirs directly under reid-exam-scans (never inbox/)."""
+    if not cache_root.is_dir():
+        return []
+    resolved = cache_root.resolve()
+    if resolved.name != "reid-exam-scans":
+        return []
+    return _cleanup_expired_subdirs(resolved, days, exclude=exclude)
+
+
+def cleanup_old_archives(archive_dir: Path, cache_root: Path, days: float, exclude: Path | None = None) -> list[str]:
+    """Clean expired claimed archive dirs under <cache_root>/archive/ (never inbox/)."""
+    if not archive_dir.is_dir():
+        return []
+    resolved_archive = archive_dir.resolve()
+    if resolved_archive.name != "archive" or resolved_archive.parent != cache_root.resolve():
+        return []
+    return _cleanup_expired_subdirs(resolved_archive, days, exclude=exclude)
+
+
 def play_chime() -> None:
     if not os.path.isfile(CHIME_PATH):
         return
     try:
         subprocess.Popen(
             ["afplay", CHIME_PATH],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def _applescript_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+
+def notify_macos(title: str, message: str) -> None:
+    """Best-effort non-blocking macOS notification via osascript."""
+    if not os.path.isfile("/usr/bin/osascript"):
+        return
+    script = f'display notification "{_applescript_escape(message)}" with title "{_applescript_escape(title)}"'
+    try:
+        subprocess.Popen(
+            ["/usr/bin/osascript", "-e", script],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -520,6 +654,93 @@ def analyze_blank_page(
 
 
 # ---------------------------------------------------------------------------
+# Process & daemon state helpers
+# ---------------------------------------------------------------------------
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def get_running_daemon_pid(paths: dict[str, Path]) -> int | None:
+    pid_file = paths["daemon_pid"]
+    if not pid_file.is_file():
+        return None
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except ValueError:
+        return None
+    if pid <= 0 or not _pid_alive(pid):
+        return None
+    # Verify PID belongs to this script to avoid recycled PID false positives.
+    try:
+        cmdline = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "command="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+        if "scan_watch.py" not in cmdline or "daemon" not in cmdline:
+            return None
+    except (subprocess.SubprocessError, FileNotFoundError):
+        pass
+    return pid
+
+
+def get_inbox_summary(paths: dict[str, Path]) -> dict[str, Any]:
+    inbox_dir = paths["inbox_dir"]
+    pending_path = inbox_dir / "pending.json"
+    manifest = read_json_safe(pending_path)
+    pages = manifest.get("pages", []) if manifest else []
+    skipped = manifest.get("skipped_blank", []) if manifest else []
+    batches = manifest.get("batches", []) if manifest else []
+    daemon_pid = get_running_daemon_pid(paths)
+    daemon_state = read_json_safe(paths["daemon_state"]) or {}
+    return {
+        "daemon_running": daemon_pid is not None,
+        "daemon_pid": daemon_pid,
+        "daemon_state": daemon_state.get("state", "stopped" if daemon_pid is None else "unknown"),
+        "pending": bool(pages),
+        "page_count": len(pages),
+        "skipped_blank_count": len(skipped),
+        "batch_count": len(batches),
+        "updated_at": manifest.get("updated_at") if manifest else None,
+        "pages": pages,
+        "skipped_blank": skipped,
+        "batches": batches,
+        "inbox_dir": str(inbox_dir),
+    }
+
+
+def _launchctl_state() -> dict[str, Any]:
+    uid = os.getuid()
+    target = f"gui/{uid}/{LAUNCH_AGENT_LABEL}"
+    try:
+        proc = subprocess.run(
+            ["launchctl", "print", target],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError) as exc:
+        return {"loaded": False, "error": str(exc)}
+    if proc.returncode != 0:
+        return {"loaded": False, "target": target}
+    state_m = re.search(r"^\s*state\s*=\s*(.+)$", proc.stdout, flags=re.MULTILINE)
+    pid_m = re.search(r"^\s*pid\s*=\s*(\d+)$", proc.stdout, flags=re.MULTILINE)
+    return {
+        "loaded": True,
+        "target": target,
+        "launchd_state": state_m.group(1).strip() if state_m else "unknown",
+        "launchd_pid": int(pid_m.group(1)) if pid_m else None,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Scanning a single batch via scanimage
 # ---------------------------------------------------------------------------
 
@@ -532,8 +753,11 @@ def run_scan_batch(
     skip_blank: bool,
     dpi: int,
     color: str,
+    manifest_filename: str = "manifest.json",
+    preserve_status: str | None = None,
+    skip_empty_manifest_creation: bool = False,
 ) -> dict[str, Any]:
-    """Execute one ADF scan batch using scanimage and update manifest.json."""
+    """Execute one ADF scan batch using scanimage and update manifest/pending JSON."""
     raw_dir = session_dir / "raw"
     pages_dir = session_dir / "pages"
     skipped_dir = session_dir / "skipped_blank"
@@ -541,6 +765,8 @@ def run_scan_batch(
     pages_dir.mkdir(parents=True, exist_ok=True)
     skipped_dir.mkdir(parents=True, exist_ok=True)
 
+    manifest_path = session_dir / manifest_filename
+    manifest_existed = manifest_path.is_file()
     manifest = load_manifest(
         session_dir,
         defaults={
@@ -549,11 +775,13 @@ def run_scan_batch(
             "dpi": dpi,
             "color": color,
         },
+        manifest_filename=manifest_filename,
     )
     batch_num = len(manifest["batches"]) + 1
-    manifest["status"] = "scanning"
-    manifest["updated_at"] = now_iso()
-    write_json_atomic(session_dir / "manifest.json", manifest)
+    if manifest_existed or not skip_empty_manifest_creation:
+        manifest["status"] = "scanning"
+        manifest["updated_at"] = now_iso()
+        write_json_atomic(manifest_path, manifest)
 
     source = "ADF Duplex" if mode == "duplex" else "ADF Front"
     batch_pattern = str(raw_dir / f"batch_{batch_num:02d}_page_%03d.jpg")
@@ -631,12 +859,17 @@ def run_scan_batch(
         "skipped_blank_pages": skipped_in_batch,
         "exit_code": proc.returncode,
         "error": error_msg,
+        "total_kept_after": len(manifest["pages"]),
     }
-    if scanned_files or error_msg:
+
+    if scanned_files or (error_msg and not skip_empty_manifest_creation):
         manifest["batches"].append(batch_record)
-    manifest["last_error"] = error_msg
-    manifest["updated_at"] = now_iso()
-    write_json_atomic(session_dir / "manifest.json", manifest)
+    if scanned_files or manifest_existed or not skip_empty_manifest_creation:
+        manifest["last_error"] = error_msg
+        manifest["updated_at"] = now_iso()
+        if preserve_status is not None:
+            manifest["status"] = preserve_status
+        write_json_atomic(manifest_path, manifest)
 
     if scanned_files:
         play_chime()
@@ -658,12 +891,44 @@ def run_scan_batch(
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    paths = get_paths()
+    daemon_pid = get_running_daemon_pid(paths)
+    inbox_info = get_inbox_summary(paths)
+
+    if daemon_pid is not None:
+        state_data = read_json_safe(paths["daemon_state"]) or {}
+        d_state = state_data.get("state", "unknown")
+        ready = d_state in ("watching", "scanning")
+        msg_map = {
+            "watching": f"常驻扫描守护进程运行中（PID {daemon_pid}，{state_data.get('device_uri', 'canon_dr')}），随时放纸按 Start 即可扫描。",
+            "scanning": f"常驻扫描守护进程正在扫描中（PID {daemon_pid}）。",
+            "mass_storage": "检测到 Canon P-208II 当前处于大容量存储模式（0x1083:0x1660）。请将机身背面 Auto Start 开关拨到 OFF，并重插 USB 线。",
+            "waiting_device": "常驻扫描守护进程运行中，当前未检测到就绪的 Canon P-208II（请确认 USB 已连接且展开进纸托盘）。",
+        }
+        report: dict[str, Any] = {
+            "ready": ready,
+            "daemon_running": True,
+            "daemon_pid": daemon_pid,
+            "daemon_state": state_data,
+            "usb_devices": state_data.get("usb_devices", []),
+            "sane_device": {"uri": state_data.get("device_uri")} if state_data.get("device_uri") else None,
+            "inbox_pending_pages": inbox_info["page_count"],
+            "inbox_skipped_blank_pages": inbox_info["skipped_blank_count"],
+            "inbox_dir": str(paths["inbox_dir"]),
+            "message": msg_map.get(d_state, state_data.get("last_error") or f"守护进程状态：{d_state}"),
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if ready else 2
+
     usb_devices = probe_canon_usb()
-    report: dict[str, Any] = {
+    report = {
         "ready": False,
+        "daemon_running": False,
         "usb_devices": usb_devices,
         "sane_device": None,
         "sensors": {},
+        "inbox_pending_pages": inbox_info["page_count"],
+        "inbox_skipped_blank_pages": inbox_info["skipped_blank_count"],
         "message": "",
     }
 
@@ -693,7 +958,15 @@ def cmd_status(args: argparse.Namespace) -> int:
                 sensor_names = ["start", "stop", "adf-loaded"]
                 if args.verbose:
                     sensor_names.extend(
-                        ["button-3", "newfile", "countonly", "bypassmode", "counter", "roller-counter", "total-counter"]
+                        [
+                            "button-3",
+                            "newfile",
+                            "countonly",
+                            "bypassmode",
+                            "counter",
+                            "roller-counter",
+                            "total-counter",
+                        ]
                     )
                 for sname in sensor_names:
                     val = sess.read_sensor(sname)
@@ -717,21 +990,242 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0 if report["ready"] else 2
 
 
-def cmd_watch(args: argparse.Namespace) -> int:
-    session_dir = Path(args.session_dir).expanduser().resolve() if args.session_dir else (
-        DEFAULT_CACHE_ROOT / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+def cmd_daemon(args: argparse.Namespace) -> int:
+    """Always-on LaunchAgent daemon monitoring P-208II Start button -> inbox/."""
+    paths = get_paths()
+    cache_root = paths["cache_root"]
+    inbox_dir = paths["inbox_dir"]
+    archive_dir = paths["archive_dir"]
+    pid_file = paths["daemon_pid"]
+    state_file = paths["daemon_state"]
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    ensure_inbox_dirs(inbox_dir)
+    archive_dir.mkdir(parents=True, exist_ok=True)
+
+    my_pid = os.getpid()
+    pid_file.write_text(f"{my_pid}\n", encoding="utf-8")
+    trigger_file = inbox_dir / ".trigger_once"
+
+    state_obj: dict[str, Any] = {
+        "pid": my_pid,
+        "state": "starting",
+        "device_uri": None,
+        "usb_devices": [],
+        "mode": args.mode,
+        "skip_blank": args.skip_blank,
+        "dpi": args.dpi,
+        "color": args.color,
+        "last_error": None,
+        "last_attempt_at": None,
+        "last_scan_at": None,
+        "started_at": now_iso(),
+        "updated_at": now_iso(),
+    }
+    last_logged_state: str | None = None
+
+    def set_state(new_state: str, *, log_msg: str | None = None, **extra: Any) -> None:
+        nonlocal last_logged_state
+        state_obj["state"] = new_state
+        state_obj["updated_at"] = now_iso()
+        state_obj.update(extra)
+        write_json_atomic(state_file, state_obj)
+        if log_msg and new_state != last_logged_state:
+            print(log_msg, flush=True)
+            last_logged_state = new_state
+
+    cleanup_old_archives(archive_dir, cache_root, args.cleanup_days)
+    cleanup_old_sessions(cache_root, args.cleanup_days)
+    last_cleanup = time.time()
+
+    stop_requested = False
+
+    def _handle_sig(signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    def sleep_interruptible(seconds: float) -> None:
+        end = time.time() + seconds
+        while not stop_requested and time.time() < end:
+            time.sleep(min(0.25, max(0.0, end - time.time())))
+
+    print(
+        f"[DAEMON START] pid={my_pid} inbox={inbox_dir} mode={args.mode} "
+        f"skip_blank={args.skip_blank} dpi={args.dpi} color={args.color}",
+        flush=True,
     )
-    session_dir.mkdir(parents=True, exist_ok=True)
-    (session_dir / "raw").mkdir(exist_ok=True)
-    (session_dir / "pages").mkdir(exist_ok=True)
-    (session_dir / "skipped_blank").mkdir(exist_ok=True)
+
+    with CanonSaneConfig() as cfg_dir:
+        sess: SaneSession | None = None
+        prev_pressed = False
+        try:
+            while not stop_requested:
+                # Periodic archive cleanup (never deletes inbox/)
+                if time.time() - last_cleanup >= 21600.0:
+                    cleanup_old_archives(archive_dir, cache_root, args.cleanup_days)
+                    cleanup_old_sessions(cache_root, args.cleanup_days)
+                    last_cleanup = time.time()
+
+                # Ensure device handle is open when scanner mode USB is present
+                if sess is None:
+                    usb_devs = probe_canon_usb_fast()
+                    has_scanner = any(d["mode"] == "scanner" for d in usb_devs)
+                    has_mass_storage = any(d["mode"] == "mass_storage" for d in usb_devs)
+
+                    if has_mass_storage and not has_scanner:
+                        set_state(
+                            "mass_storage",
+                            log_msg="[DAEMON MASS_STORAGE] 检测到 P-208II 处于大容量存储模式（0x1083:0x1660），请将背面 Auto Start 开关拨到 OFF 并重插 USB。",
+                            device_uri=None,
+                            usb_devices=usb_devs,
+                            last_error="Auto Start 开关处于 ON（0x1083:0x1660）",
+                        )
+                        sleep_interruptible(2.0)
+                        continue
+
+                    if not has_scanner:
+                        set_state(
+                            "waiting_device",
+                            log_msg="[DAEMON WAITING] 等待 Canon P-208II 连接或展开进纸托盘...",
+                            device_uri=None,
+                            usb_devices=usb_devs,
+                            last_error=None,
+                        )
+                        sleep_interruptible(2.0)
+                        continue
+
+                    try:
+                        candidate = SaneSession(cfg_dir)
+                        dev = candidate.open_first_canon()
+                        if not candidate.has_active_option("start"):
+                            candidate.close()
+                            raise RuntimeError("设备未暴露可用的 start 按钮传感器")
+                        sess = candidate
+                        prev_pressed = bool(sess.read_sensor("start"))
+                        set_state(
+                            "watching",
+                            log_msg=f"[DAEMON WATCHING] {dev['uri']} (mode={args.mode}, skip_blank={args.skip_blank}, dpi={args.dpi})",
+                            device_uri=dev["uri"],
+                            usb_devices=usb_devs,
+                            last_error=None,
+                        )
+                    except Exception as exc:
+                        if sess is not None:
+                            sess.close()
+                            sess = None
+                        set_state(
+                            "waiting_device",
+                            log_msg=f"[DAEMON OPEN_RETRY] {exc}",
+                            device_uri=None,
+                            usb_devices=usb_devs,
+                            last_error=str(exc),
+                        )
+                        sleep_interruptible(2.0)
+                        continue
+
+                # Check manual trigger sentinel (.trigger_once) or hardware button edge
+                manual_trigger = trigger_file.exists()
+                if manual_trigger:
+                    trigger_file.unlink(missing_ok=True)
+                    pressed = False
+                else:
+                    try:
+                        pressed = bool(sess.read_sensor("start"))
+                    except Exception as exc:
+                        print(f"[DAEMON SENSOR_ERROR] {exc} — reconnecting...", flush=True)
+                        sess.close()
+                        sess = None
+                        last_logged_state = None
+                        sleep_interruptible(1.0)
+                        continue
+
+                if manual_trigger or (pressed and not prev_pressed):
+                    device_uri = sess.device_uri or ""
+                    trigger_src = "manual" if manual_trigger else "button"
+                    # CRITICAL: always release libsane USB handle BEFORE launching scanimage!
+                    sess.close()
+                    sess = None
+                    time.sleep(0.15)
+
+                    set_state("scanning", last_error=None, last_attempt_at=now_iso())
+                    print(f"[DAEMON SCAN] trigger={trigger_src} uri={device_uri}", flush=True)
+                    try:
+                        with inbox_lock(inbox_dir):
+                            record = run_scan_batch(
+                                session_dir=inbox_dir,
+                                config_dir=cfg_dir,
+                                device_uri=device_uri,
+                                mode=args.mode,
+                                skip_blank=args.skip_blank,
+                                dpi=args.dpi,
+                                color=args.color,
+                                manifest_filename="pending.json",
+                                preserve_status="pending",
+                                skip_empty_manifest_creation=True,
+                            )
+                        if record["scanned_count"] > 0:
+                            state_obj["last_scan_at"] = record["timestamp"]
+                            state_obj["last_error"] = record["error"]
+                            notify_macos(
+                                "Canon P-208II 扫描完成",
+                                f"本次保留 {record['kept_count']} 页（跳过 {record['skipped_blank_count']} 张空白页），"
+                                f"待批改共 {record['total_kept_after']} 页。全部扫完后在对话中回复“批改”即可。",
+                            )
+                        elif record["error"] and "ADF" in record["error"]:
+                            state_obj["last_error"] = record["error"]
+                            notify_macos("Canon P-208II 进纸器为空", "未检测到纸张，请放好试卷后重试。")
+                        elif record["error"]:
+                            state_obj["last_error"] = record["error"]
+                            notify_macos("Canon P-208II 扫描异常", record["error"])
+                    except Exception as exc:
+                        state_obj["last_error"] = str(exc)
+                        print(f"[DAEMON SCAN_ERROR] {exc}", flush=True)
+                        notify_macos("Canon P-208II 扫描失败", str(exc))
+
+                    last_logged_state = None
+                    sleep_interruptible(0.5)
+                    prev_pressed = False
+                    continue
+
+                prev_pressed = pressed
+                time.sleep(args.poll_interval)
+        finally:
+            if sess is not None:
+                sess.close()
+                sess = None
+            state_obj["state"] = "stopped"
+            state_obj["stopped_at"] = now_iso()
+            state_obj["updated_at"] = now_iso()
+            write_json_atomic(state_file, state_obj)
+            if pid_file.is_file():
+                try:
+                    if int(pid_file.read_text(encoding="utf-8").strip()) == my_pid:
+                        pid_file.unlink(missing_ok=True)
+                except ValueError:
+                    pass
+            print("[DAEMON STOPPED]", flush=True)
+
+    return 0
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    """Manual single-conversation watcher (fallback when daemon is disabled)."""
+    paths = get_paths()
+    cache_root = paths["cache_root"]
+    session_dir = Path(args.session_dir).expanduser().resolve() if args.session_dir else (
+        cache_root / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    )
+    ensure_inbox_dirs(session_dir)
 
     stop_sentinel = session_dir / ".stop"
     pid_file = session_dir / "watcher.pid"
     if stop_sentinel.exists():
         stop_sentinel.unlink(missing_ok=True)
 
-    cleanup_old_sessions(DEFAULT_CACHE_ROOT, args.cleanup_days, exclude=session_dir)
+    cleanup_old_sessions(cache_root, args.cleanup_days, exclude=session_dir)
 
     manifest = load_manifest(
         session_dir,
@@ -752,7 +1246,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
     write_json_atomic(session_dir / "manifest.json", manifest)
     pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
-    # Immediately flush session path so caller can track it.
     print(f"SESSION_DIR={session_dir}", flush=True)
 
     stop_requested = False
@@ -772,7 +1265,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
         prev_pressed = False
         try:
             while not should_stop():
-                # Ensure handle is open
                 if sess is None:
                     try:
                         candidate = SaneSession(cfg_dir)
@@ -781,7 +1273,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
                             candidate.close()
                             raise RuntimeError("设备未暴露可用的 start 按钮传感器")
                         sess = candidate
-                        # Baseline read so an already-held button won't spuriously trigger
                         prev_pressed = bool(sess.read_sensor("start"))
                         manifest = load_manifest(session_dir)
                         manifest["status"] = "watching"
@@ -789,7 +1280,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         manifest["last_error"] = None
                         manifest["updated_at"] = now_iso()
                         write_json_atomic(session_dir / "manifest.json", manifest)
-                        print(f"[WATCHING] {dev['uri']} (mode={args.mode}, skip_blank={args.skip_blank}, dpi={args.dpi})", flush=True)
+                        print(
+                            f"[WATCHING] {dev['uri']} (mode={args.mode}, skip_blank={args.skip_blank}, dpi={args.dpi})",
+                            flush=True,
+                        )
                     except Exception as exc:
                         if sess is not None:
                             sess.close()
@@ -800,14 +1294,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         manifest["updated_at"] = now_iso()
                         write_json_atomic(session_dir / "manifest.json", manifest)
                         print(f"[WAITING_DEVICE] {exc}", flush=True)
-                        # Wait briefly before retry, checking stop signal
                         for _ in range(8):
                             if should_stop():
                                 break
                             time.sleep(0.25)
                         continue
 
-                # Poll hardware Start button sensor
                 try:
                     pressed = bool(sess.read_sensor("start"))
                 except Exception as exc:
@@ -819,7 +1311,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
                 if pressed and not prev_pressed:
                     device_uri = sess.device_uri or ""
-                    # CRITICAL: always release libsane USB handle BEFORE launching scanimage!
                     sess.close()
                     sess = None
                     time.sleep(0.15)
@@ -839,7 +1330,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         manifest["updated_at"] = now_iso()
                         write_json_atomic(session_dir / "manifest.json", manifest)
                         print(f"[SCAN_ERROR] {exc}", flush=True)
-                    # Brief settle period before re-opening for next batch
                     time.sleep(0.5)
                     prev_pressed = False
                     continue
@@ -863,10 +1353,58 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def cmd_scan_once(args: argparse.Namespace) -> int:
+    paths = get_paths()
+    daemon_pid = get_running_daemon_pid(paths)
+
+    # Delegate cleanly to the running daemon when no explicit --session-dir is passed.
+    if args.session_dir is None and daemon_pid is not None:
+        inbox_dir = paths["inbox_dir"]
+        ensure_inbox_dirs(inbox_dir)
+        before_pending = read_json_safe(inbox_dir / "pending.json") or {}
+        before_batches = len(before_pending.get("batches", []))
+        before_updated = before_pending.get("updated_at")
+        before_state = read_json_safe(paths["daemon_state"]) or {}
+        before_attempt = before_state.get("last_attempt_at")
+
+        trigger_file = inbox_dir / ".trigger_once"
+        trigger_file.write_text(now_iso() + "\n", encoding="utf-8")
+
+        deadline = time.time() + 60.0
+        while time.time() < deadline:
+            cur_pending = read_json_safe(inbox_dir / "pending.json") or {}
+            cur_batches = len(cur_pending.get("batches", []))
+            cur_updated = cur_pending.get("updated_at")
+            cur_state = read_json_safe(paths["daemon_state"]) or {}
+            if cur_batches > before_batches or (cur_updated and cur_updated != before_updated):
+                if cur_state.get("state") != "scanning":
+                    print(json.dumps(get_inbox_summary(paths), ensure_ascii=False, indent=2))
+                    return 0
+            if (
+                cur_state.get("last_attempt_at")
+                and cur_state.get("last_attempt_at") != before_attempt
+                and cur_state.get("state") not in ("scanning", "starting")
+            ):
+                print(
+                    json.dumps(
+                        {
+                            "delegated_to_daemon": True,
+                            "error": cur_state.get("last_error"),
+                            "inbox": get_inbox_summary(paths),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 1 if cur_state.get("last_error") else 0
+            time.sleep(0.3)
+
+        print(json.dumps({"error": "等待常驻守护进程执行扫描超时（60s）"}, ensure_ascii=False, indent=2))
+        return 1
+
     session_dir = Path(args.session_dir).expanduser().resolve() if args.session_dir else (
-        DEFAULT_CACHE_ROOT / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        paths["cache_root"] / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     )
-    session_dir.mkdir(parents=True, exist_ok=True)
+    ensure_inbox_dirs(session_dir)
     with CanonSaneConfig() as cfg_dir:
         sess = SaneSession(cfg_dir)
         try:
@@ -886,14 +1424,6 @@ def cmd_scan_once(args: argparse.Namespace) -> int:
     print(f"SESSION_DIR={session_dir}", flush=True)
     print(json.dumps(record, ensure_ascii=False, indent=2))
     return 0 if record["scanned_count"] > 0 or not record["error"] else 1
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
@@ -950,22 +1480,265 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _clear_dir_files(directory: Path) -> None:
+    if not directory.is_dir():
+        return
+    for entry in directory.iterdir():
+        if entry.is_file() or entry.is_symlink():
+            entry.unlink(missing_ok=True)
+
+
+def cmd_inbox(args: argparse.Namespace) -> int:
+    paths = get_paths()
+    cache_root = paths["cache_root"]
+    inbox_dir = paths["inbox_dir"]
+    archive_dir = paths["archive_dir"]
+    pending_path = inbox_dir / "pending.json"
+
+    if args.action == "status":
+        print(json.dumps(get_inbox_summary(paths), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.action == "claim":
+        ensure_inbox_dirs(inbox_dir)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        with inbox_lock(inbox_dir):
+            manifest = read_json_safe(pending_path)
+            pages = manifest.get("pages", []) if manifest else []
+            if not manifest or not pages:
+                print(
+                    json.dumps(
+                        {"claimed": False, "pages": [], "message": "收件箱暂无待批改试卷"},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+
+            base_name = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            dest = archive_dir / base_name
+            suffix = 2
+            while dest.exists():
+                dest = archive_dir / f"{base_name}_{suffix}"
+                suffix += 1
+            (dest / "pages").mkdir(parents=True, exist_ok=True)
+            (dest / "skipped_blank").mkdir(parents=True, exist_ok=True)
+
+            path_map: dict[str, str] = {}
+
+            for p_str in list(manifest.get("pages", [])):
+                src = Path(p_str)
+                if src.is_file():
+                    dst = dest / "pages" / src.name
+                    shutil.move(str(src), str(dst))
+                    path_map[p_str] = str(dst)
+
+            # Pick up any stray files in inbox/pages/
+            for stray in sorted((inbox_dir / "pages").iterdir()):
+                if stray.is_file():
+                    dst = dest / "pages" / stray.name
+                    shutil.move(str(stray), str(dst))
+                    path_map[str(stray)] = str(dst)
+
+            for s_str in list(manifest.get("skipped_blank", [])):
+                src = Path(s_str)
+                if src.is_file():
+                    dst = dest / "skipped_blank" / src.name
+                    shutil.move(str(src), str(dst))
+                    path_map[s_str] = str(dst)
+
+            for stray in sorted((inbox_dir / "skipped_blank").iterdir()):
+                if stray.is_file():
+                    dst = dest / "skipped_blank" / stray.name
+                    shutil.move(str(stray), str(dst))
+                    path_map[str(stray)] = str(dst)
+
+            _clear_dir_files(inbox_dir / "raw")
+
+            def _rewrite(items: list[str], fallback_sub: str) -> list[str]:
+                out: list[str] = []
+                for item in items:
+                    out.append(path_map.get(item, str(dest / fallback_sub / Path(item).name)))
+                return out
+
+            manifest["pages"] = _rewrite(manifest.get("pages", []), "pages")
+            manifest["skipped_blank"] = _rewrite(manifest.get("skipped_blank", []), "skipped_blank")
+            for b in manifest.get("batches", []):
+                if isinstance(b, dict):
+                    b["kept_pages"] = _rewrite(b.get("kept_pages", []), "pages")
+                    b["skipped_blank_pages"] = _rewrite(b.get("skipped_blank_pages", []), "skipped_blank")
+
+            manifest["session_dir"] = str(dest)
+            manifest["status"] = "claimed"
+            manifest["claimed_at"] = now_iso()
+            manifest["updated_at"] = now_iso()
+            write_json_atomic(dest / "manifest.json", manifest)
+            pending_path.unlink(missing_ok=True)
+
+        cleanup_old_archives(archive_dir, cache_root, args.cleanup_days, exclude=dest)
+        print(
+            json.dumps(
+                {"claimed": True, "archive_dir": str(dest), "manifest": manifest},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.action == "discard":
+        ensure_inbox_dirs(inbox_dir)
+        with inbox_lock(inbox_dir):
+            manifest = read_json_safe(pending_path)
+            removed_pages = len(manifest.get("pages", [])) if manifest else 0
+            if removed_pages == 0:
+                removed_pages = sum(1 for p in (inbox_dir / "pages").iterdir() if p.is_file())
+            _clear_dir_files(inbox_dir / "raw")
+            _clear_dir_files(inbox_dir / "pages")
+            _clear_dir_files(inbox_dir / "skipped_blank")
+            pending_path.unlink(missing_ok=True)
+        print(
+            json.dumps({"discarded": True, "removed_pages": removed_pages}, ensure_ascii=False, indent=2)
+        )
+        return 0
+
+    return 1
+
+
+def _build_daemon_status_report() -> dict[str, Any]:
+    paths = get_paths()
+    daemon_pid = get_running_daemon_pid(paths)
+    state_data = read_json_safe(paths["daemon_state"]) or {}
+    inbox_info = get_inbox_summary(paths)
+    return {
+        "label": LAUNCH_AGENT_LABEL,
+        "plist_exists": LAUNCH_AGENT_PLIST.is_file(),
+        "plist_path": str(LAUNCH_AGENT_PLIST),
+        "launchctl": _launchctl_state(),
+        "daemon_running": daemon_pid is not None,
+        "daemon_pid": daemon_pid,
+        "daemon_state": state_data,
+        "log_path": str(paths["daemon_log"]),
+        "inbox_pending_pages": inbox_info["page_count"],
+        "inbox_skipped_blank_pages": inbox_info["skipped_blank_count"],
+    }
+
+
+def cmd_daemon_install(args: argparse.Namespace) -> int:
+    paths = get_paths()
+    paths["cache_root"].mkdir(parents=True, exist_ok=True)
+    ensure_inbox_dirs(paths["inbox_dir"])
+    paths["archive_dir"].mkdir(parents=True, exist_ok=True)
+    LAUNCH_AGENT_PLIST.parent.mkdir(parents=True, exist_ok=True)
+
+    python_bin = PREFERRED_PYTHON if os.path.isfile(PREFERRED_PYTHON) else sys.executable
+    script_path = str(Path(__file__).resolve())
+    skip_flag = "--skip-blank" if args.skip_blank else "--no-skip-blank"
+
+    plist_data = {
+        "Label": LAUNCH_AGENT_LABEL,
+        "ProgramArguments": [
+            python_bin,
+            "-B",
+            script_path,
+            "daemon",
+            "--mode",
+            args.mode,
+            skip_flag,
+            "--dpi",
+            str(args.dpi),
+            "--color",
+            args.color,
+        ],
+        "EnvironmentVariables": {
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUNBUFFERED": "1",
+        },
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 5,
+        "LimitLoadToSessionType": "Aqua",
+        "StandardOutPath": str(paths["daemon_log"]),
+        "StandardErrorPath": str(paths["daemon_log"]),
+    }
+
+    LAUNCH_AGENT_PLIST.write_bytes(plistlib.dumps(plist_data))
+
+    uid = os.getuid()
+    domain = f"gui/{uid}"
+    target = f"{domain}/{LAUNCH_AGENT_LABEL}"
+    subprocess.run(["launchctl", "bootout", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.3)
+    res = subprocess.run(
+        ["launchctl", "bootstrap", domain, str(LAUNCH_AGENT_PLIST)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        print(
+            json.dumps(
+                {
+                    "installed": False,
+                    "error": f"launchctl bootstrap 失败 ({res.returncode}): {(res.stderr or res.stdout).strip()}",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
+
+    deadline = time.time() + 4.0
+    while time.time() < deadline:
+        st = read_json_safe(paths["daemon_state"])
+        if st and st.get("state") in ("watching", "waiting_device", "mass_storage", "scanning"):
+            if get_running_daemon_pid(paths) is not None:
+                break
+        time.sleep(0.25)
+
+    report = _build_daemon_status_report()
+    report["installed"] = True
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_daemon_uninstall(_args: argparse.Namespace) -> int:
+    uid = os.getuid()
+    target = f"gui/{uid}/{LAUNCH_AGENT_LABEL}"
+    subprocess.run(["launchctl", "bootout", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    existed = LAUNCH_AGENT_PLIST.is_file()
+    LAUNCH_AGENT_PLIST.unlink(missing_ok=True)
+    print(
+        json.dumps(
+            {"uninstalled": True, "label": LAUNCH_AGENT_LABEL, "plist_removed": existed},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_daemon_status(_args: argparse.Namespace) -> int:
+    report = _build_daemon_status_report()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["daemon_running"] else 2
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Canon imageFORMULA P-208II 物理按钮监听与双面批量扫描工具"
+        description="Canon imageFORMULA P-208II 常驻守护进程、收件箱管理与双面批量扫描工具"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_status = sub.add_parser("status", help="检查扫描仪 USB 模式、SANE 连接及按钮传感器状态")
-    p_status.add_argument("--verbose", action="store_true", help="同时显示所有计数器与扩展按钮状态")
+    p_status = sub.add_parser("status", help="检查扫描仪/守护进程状态及收件箱待批改页数")
+    p_status.add_argument("--verbose", action="store_true", help="非守护模式下显示所有计数器与扩展按钮")
     p_status.set_defaults(func=cmd_status)
 
     def add_scan_args(p: argparse.ArgumentParser) -> None:
-        p.add_argument(
-            "--session-dir",
-            default=None,
-            help="扫描会话目录（默认：~/Library/Caches/reid-exam-scans/<YYYYMMDD_HHMMSS>）",
-        )
         p.add_argument(
             "--mode",
             choices=("duplex", "simplex"),
@@ -981,17 +1754,40 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--dpi", type=int, default=300, choices=(100, 150, 200, 240, 300, 400, 600))
         p.add_argument("--color", choices=("Color", "Gray"), default="Color")
 
-    p_watch = sub.add_parser("watch", help="后台监听物理 Start 按钮，按下即自动批量扫描")
+    p_daemon = sub.add_parser("daemon", help="常驻监听物理 Start 按钮并累加存入 inbox/（供 LaunchAgent 调用）")
+    add_scan_args(p_daemon)
+    p_daemon.add_argument("--poll-interval", type=float, default=0.25, help="轮询间隔（秒，默认 0.25）")
+    p_daemon.add_argument("--cleanup-days", type=float, default=3.0, help="自动清理超过 N 天的已归档扫描缓存（默认 3）")
+    p_daemon.set_defaults(func=cmd_daemon)
+
+    p_di = sub.add_parser("daemon-install", help="安装并启动 macOS LaunchAgent 常驻扫描守护进程")
+    add_scan_args(p_di)
+    p_di.set_defaults(func=cmd_daemon_install)
+
+    p_du = sub.add_parser("daemon-uninstall", help="卸载并停止 macOS LaunchAgent 常驻扫描守护进程")
+    p_du.set_defaults(func=cmd_daemon_uninstall)
+
+    p_ds = sub.add_parser("daemon-status", help="查看常驻扫描守护进程与收件箱状态")
+    p_ds.set_defaults(func=cmd_daemon_status)
+
+    p_inbox = sub.add_parser("inbox", help="管理常驻扫描收件箱（status / claim / discard）")
+    p_inbox.add_argument("action", choices=("status", "claim", "discard"))
+    p_inbox.add_argument("--cleanup-days", type=float, default=3.0, help="claim 后清理超过 N 天的旧归档（默认 3）")
+    p_inbox.set_defaults(func=cmd_inbox)
+
+    p_watch = sub.add_parser("watch", help="（备用）单会话前台/后台监听物理 Start 按钮")
+    p_watch.add_argument("--session-dir", default=None, help="扫描会话目录")
     add_scan_args(p_watch)
     p_watch.add_argument("--poll-interval", type=float, default=0.25, help="轮询间隔（秒，默认 0.25）")
     p_watch.add_argument("--cleanup-days", type=float, default=3.0, help="启动时自动清理超过 N 天的旧扫描缓存（默认 3）")
     p_watch.set_defaults(func=cmd_watch)
 
-    p_once = sub.add_parser("scan-once", help="立即执行一次手动批量扫描（不等待按钮）")
+    p_once = sub.add_parser("scan-once", help="立即执行一次批量扫描（守护进程运行时自动委托，不抢 USB）")
+    p_once.add_argument("--session-dir", default=None, help="显式指定目录时绕过收件箱直接扫描")
     add_scan_args(p_once)
     p_once.set_defaults(func=cmd_scan_once)
 
-    p_stop = sub.add_parser("stop", help="停止后台监听进程并输出最终 manifest.json")
+    p_stop = sub.add_parser("stop", help="（备用）停止单会话 watch 进程并输出最终 manifest.json")
     p_stop.add_argument("--session-dir", required=True, help="扫描会话目录")
     p_stop.set_defaults(func=cmd_stop)
 
