@@ -154,26 +154,39 @@ def find_scanimage() -> str:
 
 
 class CanonSaneConfig:
-    """Temporary SANE_CONFIG_DIR enabling only canon_dr for ~0.16s discovery."""
+    """SANE_CONFIG_DIR enabling only canon_dr for fast discovery."""
 
-    def __init__(self) -> None:
+    def __init__(self, persistent_dir: Path | None = None) -> None:
+        self._persistent_dir = persistent_dir
         self._dir: str | None = None
 
+    @staticmethod
+    def ensure_files(cfg_dir: str | Path, *, force: bool = False) -> None:
+        cfg_path = Path(cfg_dir)
+        cfg_path.mkdir(parents=True, exist_ok=True)
+        dll_conf = cfg_path / "dll.conf"
+        if force or not dll_conf.is_file():
+            dll_conf.write_text("canon_dr\n", encoding="utf-8")
+        canon_conf = cfg_path / "canon_dr.conf"
+        if force or not canon_conf.is_file():
+            for cand in DEFAULT_SANE_ETC_CANDIDATES:
+                src = Path(cand)
+                if src.is_file():
+                    canon_conf.write_bytes(src.read_bytes())
+                    break
+
     def __enter__(self) -> str:
-        self._dir = tempfile.mkdtemp(prefix="reid_sane_cfg_")
-        cfg_dir = Path(self._dir)
-        (cfg_dir / "dll.conf").write_text("canon_dr\n", encoding="utf-8")
-        for cand in DEFAULT_SANE_ETC_CANDIDATES:
-            src = Path(cand)
-            if src.is_file():
-                shutil.copy2(src, cfg_dir / "canon_dr.conf")
-                break
+        if self._persistent_dir is not None:
+            self._dir = str(self._persistent_dir)
+        else:
+            self._dir = tempfile.mkdtemp(prefix="reid_sane_cfg_")
+        self.ensure_files(self._dir, force=True)
         return self._dir
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._dir:
+        if self._dir and self._persistent_dir is None:
             shutil.rmtree(self._dir, ignore_errors=True)
-            self._dir = None
+        self._dir = None
 
 
 class SaneSession:
@@ -223,6 +236,7 @@ class SaneSession:
     def init(self) -> None:
         if self._initialized:
             return
+        CanonSaneConfig.ensure_files(self._config_dir)
         os.environ["SANE_CONFIG_DIR"] = self._config_dir
         ver = ctypes.c_int()
         rc = self.lib.sane_init(ctypes.byref(ver), None)
@@ -950,7 +964,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        with CanonSaneConfig() as cfg_dir:
+        with CanonSaneConfig(persistent_dir=cache_root / "sane_cfg") as cfg_dir:
             sess = SaneSession(cfg_dir)
             try:
                 dev = sess.open_first_canon()
@@ -1058,7 +1072,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         flush=True,
     )
 
-    with CanonSaneConfig() as cfg_dir:
+    with CanonSaneConfig(persistent_dir=cache_root / "sane_cfg") as cfg_dir:
         sess: SaneSession | None = None
         prev_pressed = False
         try:
@@ -1097,6 +1111,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                         sleep_interruptible(2.0)
                         continue
 
+                    candidate: SaneSession | None = None
                     try:
                         candidate = SaneSession(cfg_dir)
                         dev = candidate.open_first_canon()
@@ -1113,6 +1128,8 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                             last_error=None,
                         )
                     except Exception as exc:
+                        if candidate is not None and candidate is not sess:
+                            candidate.close()
                         if sess is not None:
                             sess.close()
                             sess = None
@@ -1260,12 +1277,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
     def should_stop() -> bool:
         return stop_requested or stop_sentinel.exists()
 
-    with CanonSaneConfig() as cfg_dir:
+    with CanonSaneConfig(persistent_dir=cache_root / "sane_cfg") as cfg_dir:
         sess: SaneSession | None = None
         prev_pressed = False
         try:
             while not should_stop():
                 if sess is None:
+                    candidate: SaneSession | None = None
                     try:
                         candidate = SaneSession(cfg_dir)
                         dev = candidate.open_first_canon()
@@ -1285,6 +1303,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                             flush=True,
                         )
                     except Exception as exc:
+                        if candidate is not None and candidate is not sess:
+                            candidate.close()
                         if sess is not None:
                             sess.close()
                             sess = None
@@ -1405,7 +1425,7 @@ def cmd_scan_once(args: argparse.Namespace) -> int:
         paths["cache_root"] / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     )
     ensure_inbox_dirs(session_dir)
-    with CanonSaneConfig() as cfg_dir:
+    with CanonSaneConfig(persistent_dir=cache_root / "sane_cfg") as cfg_dir:
         sess = SaneSession(cfg_dir)
         try:
             dev = sess.open_first_canon()
