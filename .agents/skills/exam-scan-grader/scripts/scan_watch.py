@@ -964,7 +964,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        with CanonSaneConfig(persistent_dir=cache_root / "sane_cfg") as cfg_dir:
+        with CanonSaneConfig() as cfg_dir:
             sess = SaneSession(cfg_dir)
             try:
                 dev = sess.open_first_canon()
@@ -1277,7 +1277,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     def should_stop() -> bool:
         return stop_requested or stop_sentinel.exists()
 
-    with CanonSaneConfig(persistent_dir=cache_root / "sane_cfg") as cfg_dir:
+    with CanonSaneConfig() as cfg_dir:
         sess: SaneSession | None = None
         prev_pressed = False
         try:
@@ -1425,7 +1425,7 @@ def cmd_scan_once(args: argparse.Namespace) -> int:
         paths["cache_root"] / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     )
     ensure_inbox_dirs(session_dir)
-    with CanonSaneConfig(persistent_dir=cache_root / "sane_cfg") as cfg_dir:
+    with CanonSaneConfig() as cfg_dir:
         sess = SaneSession(cfg_dir)
         try:
             dev = sess.open_first_canon()
